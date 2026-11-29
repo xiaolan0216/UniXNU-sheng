@@ -17,12 +17,53 @@ from unixnu.ipsw import Ipsw
 from unixnu.userdata import disk_blocks, image_size
 
 
+def pin_locked_git_sources():
+    """Materialise branch-pinned git sources at the commit the lock names.
+
+    tools/source-lock.json pins a source by a branch ref and by the commit that ref pointed at
+    when the lock was written. tools/fetch-sources.py clones the ref and then requires HEAD to
+    equal the locked commit, so the fetch fails as soon as upstream advances the branch. Check
+    the locked commit out here; fetch-sources.py then only has to verify it.
+    """
+    import shutil
+    deps = DEVICE / 'drivers/Ath12kWifi/deps'
+    lock = json.loads((DEVICE / 'drivers/Ath12kWifi/tools/source-lock.json').read_text())
+
+    def head(directory):
+        result = subprocess.run(['git', '-C', str(directory), 'rev-parse', 'HEAD'],
+                                capture_output=True, text=True)
+        return result.stdout.strip() if result.returncode == 0 else ''
+
+    for name in ('linux', 'freebsd'):
+        source = lock[name]
+        directory = deps / name
+        if directory.is_dir():
+            if head(directory) == source['commit']:
+                continue
+            shutil.rmtree(directory)
+        deps.mkdir(parents=True, exist_ok=True)
+        print(f'== pin {name} at {source["commit"]}', flush=True)
+        subprocess.run(['git', 'clone', '--depth', '1', '--filter=blob:none', '--sparse',
+                        '--no-checkout', '--branch', source['ref'], source['url'],
+                        str(directory)], check=True)
+        if head(directory) != source['commit']:
+            # The ref moved after the lock was written: take the locked revision itself.
+            print(f'   {source["ref"]} no longer points at the locked commit; fetching it', flush=True)
+            subprocess.run(['git', '-C', str(directory), 'fetch', '--depth', '1', 'origin',
+                            source['commit']], check=True)
+            subprocess.run(['git', '-C', str(directory), 'checkout', '--detach', 'FETCH_HEAD'],
+                           check=True)
+        if head(directory) != source['commit']:
+            raise SystemExit(f'{name}: cannot materialise the locked commit {source["commit"]}')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--reuse-policies', action='store_true', help='use the selected profile\'s signed root headers and public key')
     args = parser.parse_args()
     subprocess.run([sys.executable, str(DEVICE / 'scripts/extract-files.py'),
                     '--device', str(DEVICE)], check=True)
+    pin_locked_git_sources()
     subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] /
                                       'drivers/Ath12kWifi/tools/fetch-sources.py')], check=True)
     ctx = Context(cli_parser().parse_args(['build', 'kernel', '-D', str(Path(__file__).resolve().parents[1]),
