@@ -24,6 +24,10 @@ def pin_locked_git_sources():
     when the lock was written. tools/fetch-sources.py clones the ref and then requires HEAD to
     equal the locked commit, so the fetch fails as soon as upstream advances the branch. Check
     the locked commit out here; fetch-sources.py then only has to verify it.
+
+    The clone must materialise the working tree (no --no-checkout): fetch-sources.py runs
+    `git diff --name-only HEAD -- <paths>` and rejects any imported source it considers modified,
+    and with an empty working tree every file is reported as modified.
     """
     import shutil
     deps = DEVICE / 'drivers/Ath12kWifi/deps'
@@ -40,18 +44,21 @@ def pin_locked_git_sources():
         if directory.is_dir():
             if head(directory) == source['commit']:
                 continue
+            print(f'== {name} is not at the locked commit; re-fetching', flush=True)
             shutil.rmtree(directory)
         deps.mkdir(parents=True, exist_ok=True)
         print(f'== pin {name} at {source["commit"]}', flush=True)
         subprocess.run(['git', 'clone', '--depth', '1', '--filter=blob:none', '--sparse',
-                        '--no-checkout', '--branch', source['ref'], source['url'],
-                        str(directory)], check=True)
+                        '--branch', source['ref'], source['url'], str(directory)], check=True)
         if head(directory) != source['commit']:
             # The ref moved after the lock was written: take the locked revision itself.
-            print(f'   {source["ref"]} no longer points at the locked commit; fetching it', flush=True)
+            print(f'   {source["ref"]} no longer points at the locked commit; fetching it',
+                  flush=True)
             subprocess.run(['git', '-C', str(directory), 'fetch', '--depth', '1', 'origin',
                             source['commit']], check=True)
             subprocess.run(['git', '-C', str(directory), 'checkout', '--detach', 'FETCH_HEAD'],
+                           check=True)
+            subprocess.run(['git', '-C', str(directory), 'sparse-checkout', 'reapply'],
                            check=True)
         if head(directory) != source['commit']:
             raise SystemExit(f'{name}: cannot materialise the locked commit {source["commit"]}')
