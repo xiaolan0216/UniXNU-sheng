@@ -1,0 +1,159 @@
+name: Build UEFI for 12G sheng (Linux)
+
+# The upstream 12G workflow runs on macos-26 only because the author's pipeline
+# is macOS-centric. The firmware step itself needs nothing macOS-specific:
+# uniXNU/scripts/unixnu/firmware.py requires only clang, python3 and make, and
+# docs/building.md states plainly that "Package, firmware and boot image
+# commands run locally on supported macOS or Linux hosts".
+#
+# The macOS runners are heavily contended ("The job was not acquired by Runner
+# of type hosted even after multiple attempts" / "Due to capacity constraints,
+# jobs targeting macOS arm64 runners may experience longer queue times"), so this
+# variant runs the identical step on ubuntu-latest, which is acquired in seconds.
+#
+# The only Linux adjustment is providing the CLANG_BIN shim directory the EDK II
+# CLANGPDB toolchain expects: the upstream workflow symlinks clang/llvm-lib/
+# llvm-rc/lld-link out of Homebrew's llvm@22 and lld@22. On Ubuntu the same four
+# names come from a single LLVM 22 install (llvm-ar is llvm-lib's equivalent and
+# is symlinked for completeness).
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  uefi:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out device sources
+        uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+      - name: Check out core sources
+        uses: actions/checkout@v4
+        with:
+          repository: xiaolan0216/UniXNU
+          ref: 38524183f67ada284c97b493838af381836871f8
+          path: UniXNU
+          submodules: recursive
+      - name: Check out firmware sources
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: 4e782bdcb040f3e5b1754b7f11f28a75e1a98871
+          path: uefi-sheng
+          submodules: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Restore build cache
+        uses: actions/cache/restore@v4
+        with:
+          key: sheng-macos27-build-v1-Linux-${{ github.run_id }}
+          restore-keys: sheng-macos27-build-v1-Linux-
+          path: |
+            UniXNU/out/feeds
+            device/.cache/firmware
+      - name: Patch MemoryMapLib for 12 GiB sheng (avoid 0x8B9D00000 abort)
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('uefi-sheng/Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/MemoryMapLib.c')
+          s = p.read_text()
+          # 1. Static fallback: cap DRAM bank 1 low below 0x8B9D00000 (0x880000000 + 0x39000000 = 0x8B9000000)
+          old1 = '{"DRAM bank 1 low", 0x880000000, 0x3B300000,'
+          new1 = '{"DRAM bank 1 low", 0x880000000, 0x39000000,'
+          assert old1 in s, "missing old1"
+          s = s.replace(old1, new1, 1)
+
+          # 2. Allow 8/12/16 GiB ddr_size in ShengPrepareMemoryMap so ABL FDT reservations are applied
+          old2 = 'if (Value == NULL || Length != 4 || Fdt32ToCpu (ReadUnaligned32 (Value)) != 8 ||'
+          new2 = 'UINT32 DdrSize = (Value != NULL && Length == 4) ? Fdt32ToCpu (ReadUnaligned32 (Value)) : 0;\n  if ((DdrSize != 8 && DdrSize != 12 && DdrSize != 16) ||'
+          assert old2 in s, "missing old2"
+          s = s.replace(old2, new2, 1)
+
+          # 3. Allow high bank up to 16 GiB (0xc00000000) and accept bank covering 0x8c0000000..0xa00000000
+          old3 = '(Base >= 0x880000000ULL && End <= 0xa00000000ULL))) { return; }\n    if (Base == 0x8c0000000ULL && End == 0xa00000000ULL) { HasHighBank = TRUE; }'
+          new3 = '(Base >= 0x880000000ULL && End <= 0xc00000000ULL))) { return; }\n    if (Base <= 0x8c0000000ULL && End >= 0xa00000000ULL) { HasHighBank = TRUE; }'
+          assert old3 in s, "missing old3"
+          s = s.replace(old3, new3, 1)
+
+          old4 = '(Inputs[I].Base >= 0x880000000ULL && Inputs[I].End <= 0xa00000000ULL))) { return; }'
+          new4 = '(Inputs[I].Base >= 0x880000000ULL && Inputs[I].End <= 0xc00000000ULL))) { return; }'
+          assert old4 in s, "missing old4"
+          s = s.replace(old4, new4, 1)
+
+          # 4. Cap extra appended free fragments to <= 0xa00000000ULL to match tested XNU window
+          old5 = 'UINT64 End = Free[I].End & ~0xfffULL;\n    if (!ShengAppend (ShengFreeDescriptor (), Base, End, &Count)) { return; }'
+          new5 = 'UINT64 End = MIN (Free[I].End, 0xa00000000ULL) & ~0xfffULL;\n    if (Base >= End) { continue; }\n    if (!ShengAppend (ShengFreeDescriptor (), Base, End, &Count)) { return; }'
+          assert old5 in s, "missing old5"
+          s = s.replace(old5, new5, 1)
+
+          p.write_text(s)
+          print("Patched MemoryMapLib.c successfully!")
+          PY
+          git -C uefi-sheng diff Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/MemoryMapLib.c | head -60
+      - name: Install minimal UEFI build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends device-tree-compiler build-essential
+          # LLVM 22 is not in the default Ubuntu archive; the official apt.llvm.org
+          # repository carries it. clang, llvm-lib (llvm-ar) and llvm-rc ship there;
+          # lld-link comes from lld-22.
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          . /etc/os-release
+          echo "deb http://apt.llvm.org/${VERSION_CODENAME}/ llvm-toolchain-${VERSION_CODENAME}-22 main" | sudo tee /etc/apt/sources.list.d/llvm22.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22 llvm-22 || \
+            sudo apt-get install -y --no-install-recommends clang lld llvm
+          python3 - <<'PYTHON'
+          import shutil
+          from pathlib import Path
+          toolchain = Path('uefi-toolchain').resolve()
+          toolchain.mkdir(exist_ok=True)
+
+          def find(*candidates):
+              for name in candidates:
+                  found = shutil.which(name)
+                  if found:
+                      return found
+              return None
+
+          mapping = {
+              'clang':    find('clang-22', 'clang', 'clang-21', 'clang-20'),
+              'llvm-lib': find('llvm-ar-22', 'llvm-ar'),
+              'llvm-rc':  find('llvm-rc-22', 'llvm-rc'),
+              'lld-link': find('lld-link-22', 'lld-link'),
+          }
+          missing = [k for k, v in mapping.items() if v is None]
+          if missing:
+              raise SystemExit('missing UEFI toolchain tools: ' + ', '.join(missing))
+          for name, target in mapping.items():
+              link = toolchain / name
+              if link.exists() or link.is_symlink():
+                  link.unlink()
+              link.symlink_to(target)
+              print(f'{name} -> {target}')
+          with Path(__import__('os').environ['GITHUB_ENV']).open('a') as out:
+              out.write('CLANG_BIN=' + str(toolchain) + '/\n')
+          PYTHON
+          dtc --version
+      - name: Build UEFI firmware (SILICIUM_UEFI.fd)
+        working-directory: UniXNU
+        run: |
+          ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27
+          ./unixnu fetch --os macos-27
+          ./unixnu build firmware --os macos-27 --uefi ../uefi-sheng
+          ls -lh ../uefi-sheng/Build/shengPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uefi-12g-fd
+          path: uefi-sheng/Build/shengPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd
+          retention-days: 1
