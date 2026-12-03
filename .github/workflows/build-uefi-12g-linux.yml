@@ -25,7 +25,11 @@ permissions:
 
 jobs:
   uefi:
-    runs-on: ubuntu-latest
+    # ubuntu-22.04 rather than ubuntu-latest: EDK II BaseTools/Source/C is built
+    # with the host gcc/g++, and the newest Ubuntu images ship a gcc whose
+    # stricter diagnostics trip the -Werror flags EDK II uses. 22.04 carries
+    # gcc 11, which is what EDK II BaseTools is normally built with.
+    runs-on: ubuntu-22.04
     timeout-minutes: 90
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -152,8 +156,33 @@ jobs:
           ./unixnu fetch --os macos-27
           ./unixnu build firmware --os macos-27 --uefi ../uefi-sheng
           ls -lh ../uefi-sheng/Build/shengPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd
+      - name: Report build logs on failure
+        # unixnu writes each step's output to out/.../logs/*.log and only prints a
+        # one-line summary, so the real compiler error is otherwise invisible.
+        if: failure()
+        run: |
+          logs=$(find UniXNU/out -type d -name logs 2>/dev/null | head -5)
+          for dir in $logs; do
+            for f in "$dir"/basetools.log "$dir"/firmware.log "$dir"/firmware-preflight.log; do
+              if [ -f "$f" ]; then
+                echo "=================== $f ==================="
+                echo "--- size: $(wc -c < "$f") bytes"
+                grep -n -i -E "error|Error [0-9]|No such file|undefined reference|cannot find|fatal|make.*Error" "$f" | head -60 || true
+                echo "--- last 60 lines ---"
+                tail -60 "$f"
+              fi
+            done
+          done
       - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: uefi-12g-logs
+          path: |
+            UniXNU/out/sheng/*/*/logs/*.log
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        if: success()
         with:
           name: uefi-12g-fd
           path: uefi-sheng/Build/shengPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd
-          retention-days: 1
+          retention-days: 3
