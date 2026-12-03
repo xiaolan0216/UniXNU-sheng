@@ -22,10 +22,24 @@ tool = ROOT / 'build/tools/uefiextract/uefiextract'
 if not dump.exists():
     if not tool.is_file():
         import hashlib
+        import platform
         import urllib.request
         import zipfile
-        URL = 'https://github.com/LongSoft/UEFITool/releases/download/A76/UEFIExtract_NE_A76_universal_mac.zip'
-        PINNED = 'f3c5ca9402df3c14b28242dcd04b527791a12c1c0bf3c1cbbb3d1a0445168ec5'
+        # UEFIExtract is a native binary, so the asset must match the host.
+        # Both archives carry the same member name ("UEFIExtract"); the macOS
+        # entry is the original pin, unchanged.
+        RELEASES = {
+            'Darwin': ('https://github.com/LongSoft/UEFITool/releases/download/A76/'
+                       'UEFIExtract_NE_A76_universal_mac.zip',
+                       'f3c5ca9402df3c14b28242dcd04b527791a12c1c0bf3c1cbbb3d1a0445168ec5'),
+            'Linux': ('https://github.com/LongSoft/UEFITool/releases/download/A76/'
+                      'UEFIExtract_NE_A76_x64_linux.zip',
+                      '1bee0a3556d47288a0cfbfb8f08ca791a35826686cf8fb998b5f2cefdc860619'),
+        }
+        system = platform.system()
+        if system not in RELEASES:
+            raise SystemExit(f'UEFIExtract has no pinned build for {system}')
+        URL, PINNED = RELEASES[system]
         with urllib.request.urlopen(URL, timeout=60) as response:
             blob = response.read()
         if hashlib.sha256(blob).hexdigest() != PINNED:
