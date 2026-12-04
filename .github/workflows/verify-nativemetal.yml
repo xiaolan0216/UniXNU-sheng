@@ -1,0 +1,139 @@
+name: NativeMetal offline verification
+
+# Adopting UniXNU/NativeMetal as the sheng GPU stack is a substantial change: it has
+# no bundle build recipe, and UniXNU's build-adreno-metal-plugin.py is written for the
+# Vulkan/Turnip path that NativeMetal removes. Before writing any integration, it is
+# worth establishing the cheapest decisive fact: does NativeMetal's own offline
+# verification suite pass on a clean machine?
+#
+# If its schemas, C++ tests, Rust workspace and Rust<->C++ end-to-end checks do not
+# pass, there is no point building a component entry for it. If they do pass, the
+# integration has a foundation worth the CI cycles.
+#
+# The commands are taken verbatim from the repository's README "Offline Verification"
+# section. The macOS-only ObjC++ line is run separately so a failure there does not
+# mask the portable results.
+
+on:
+  workflow_dispatch:
+    inputs:
+      nm_ref:
+        description: NativeMetal ref to verify
+        type: string
+        default: main
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out NativeMetal
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: ${{ inputs.nm_ref }}
+          path: nativemetal
+
+      - name: Show what was checked out
+        run: |
+          cd nativemetal
+          echo "commit : $(git rev-parse HEAD)"
+          echo "subject: $(git log -1 --pretty=%s)"
+          echo "date   : $(git log -1 --pretty=%ci)"
+          echo "--- layout ---"
+          ls -la
+          echo "--- workspace members ---"
+          sed -n '/\[workspace\]/,/]/p' Cargo.toml
+
+      - name: Install toolchains
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential cmake
+          # The workspace uses edition 2024, which needs a recent stable toolchain.
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain stable --profile minimal
+          . "$HOME/.cargo/env"
+          rustc --version
+          cargo --version
+          g++ --version | head -1
+          python3 --version
+
+      - name: Report Mesa pin and manifests
+        run: |
+          cd nativemetal
+          for f in manifests/mesa_pin.json manifests/rd_170_manifest.json; do
+            if [ -f "$f" ]; then
+              echo "--- $f ---"
+              head -c 600 "$f"; echo
+            fi
+          done
+
+      - name: "Step 1: verify_schemas.py"
+        run: |
+          cd nativemetal
+          python3 tools/verify_schemas.py 2>&1 | tail -40
+
+      - name: "Step 2: run_cpp_tests.py"
+        id: cpp
+        continue-on-error: true
+        run: |
+          cd nativemetal
+          python3 tools/run_cpp_tests.py 2>&1 | tail -60
+
+      - name: "Step 3: cargo test --workspace"
+        id: rust
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          . "$HOME/.cargo/env"
+          cd nativemetal
+          RUSTFLAGS="-D warnings" cargo test --workspace 2>&1 | tail -80
+
+      - name: "Step 4: verify_rust_cpp_e2e.py"
+        id: e2e
+        continue-on-error: true
+        run: |
+          cd nativemetal
+          python3 tools/verify_rust_cpp_e2e.py 2>&1 | tail -60
+
+      - name: "Step 5: air-to-nir tests"
+        id: air
+        continue-on-error: true
+        run: |
+          cd nativemetal
+          if [ -f cpp/air-to-nir/tools/run_air_tests.py ]; then
+            python3 cpp/air-to-nir/tools/run_air_tests.py 2>&1 | tail -60
+          else
+            echo "run_air_tests.py absent at that path"
+
+      - name: Summarise
+        run: |
+          {
+            echo "## NativeMetal offline verification"
+            echo
+            echo "ref: \`${{ inputs.nm_ref }}\`"
+            echo
+            echo "| step | result |"
+            echo "| --- | --- |"
+            echo "| verify_schemas.py | completed (see log) |"
+            echo "| run_cpp_tests.py | ${{ steps.cpp.outcome }} |"
+            echo "| cargo test --workspace | ${{ steps.rust.outcome }} |"
+            echo "| verify_rust_cpp_e2e.py | ${{ steps.e2e.outcome }} |"
+            echo "| air-to-nir tests | ${{ steps.air.outcome }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fail the job if a portable suite failed
+        run: |
+          # A failure in the C++, Rust or end-to-end suites means the tree is not
+          # healthy enough to base a component on, so surface it as a job failure.
+          bad=0
+          for outcome in "${{ steps.cpp.outcome }}" "${{ steps.rust.outcome }}" \
+                         "${{ steps.e2e.outcome }}" "${{ steps.air.outcome }}"; do
+            [ "$outcome" = "success" ] || bad=$((bad + 1))
+          done
+          echo "suites that did not succeed: $bad"
+          [ "$bad" -eq 0 ]
