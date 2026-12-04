@@ -345,6 +345,11 @@ extern "C" IOReturn native_legacy_surface_allocate(OSObject *);
 extern "C" uint64_t native_legacy_surface_width(OSObject *),native_legacy_surface_height(OSObject *);
 extern "C" uint64_t native_legacy_surface_stride(OSObject *);
 extern "C" uint32_t native_legacy_surface_format(OSObject *),native_legacy_surface_planes(OSObject *);
+// GpuPowerProbe.cpp reads this with weak_import and treats zero as "no display wait yet".
+// The reference landed in device 875bfbd without a definition, which broke the arm64e.kernel
+// link ("Undefined symbols: _native_legacy_last_display_wait"). Provide the single strong
+// definition here so the display-bound DCVS floor can measure the last wait timestamp.
+extern "C" volatile uint64_t native_legacy_last_display_wait = 0;
 extern "C" OSObject *native_legacy_default_surface_create(OSObject *root,uint32_t width,uint32_t height) {
     if(!root || !width || !height || width>16384 || height>16384)return nullptr;
     const uint64_t stride=(uint64_t(width)*4+127)&~uint64_t(127);
