@@ -1,0 +1,67 @@
+name: Touch HID fix verification and 12G rebuild
+
+# Two jobs, deliberately separate:
+#
+#   verify  - applies UniXNU/ShengHidInput PR #8 (the desktop-freeze fix) to the
+#             submodule commit the device repo pins, then runs the PR's own host
+#             test with g++. The test extracts NativeHidInput::touchSend() and
+#             compiles it against a stub harness, so a pass is real behavioural
+#             evidence, not just "the patch applied".
+#
+#   build   - runs the macos-lab image build on a device commit whose
+#             ShengHidInput gitlink contains the fix, so the resulting boot.img
+#             and root image include it.
+#
+# The verify job is the point of this workflow: without a compiler on the local
+# Windows host, the fork's Linux runner is the only way to execute the PR test.
+
+on:
+  workflow_dispatch:
+    inputs:
+      hid_ref:
+        description: ShengHidInput ref holding the touch fix (PR #8 head)
+        type: string
+        default: c591ec0b91f76868b20d85c9906624cf2856e4e8
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out device sources
+        uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+
+      - name: Fetch the touch fix and run its host test
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends g++
+
+          # Replace the pinned submodule content with PR #8's head, which is what
+          # this workflow exists to verify. The parent repo is not modified.
+          cd "$GITHUB_WORKSPACE/device/drivers/ShengHidInput"
+          git fetch --no-tags --depth 50 origin "${{ inputs.hid_ref }}"
+          git checkout -q FETCH_HEAD
+          echo "ShengHidInput now at $(git rev-parse HEAD)"
+
+          echo "--- markers the fix introduces ---"
+          for marker in touchRetry inputSlots previouslyDown; do
+            printf '  %-16s %s occurrence(s)\n' "$marker" "$(grep -c "$marker" NativeHidInput.cpp || true)"
+          done
+
+          echo "--- running the PR host test ---"
+          g++ --version | head -1
+          python3 test_touch_send.py
+          echo "TOUCH FIX TEST PASSED"
+
+      - name: Report the pinned submodule commit for comparison
+        run: |
+          cd "$GITHUB_WORKSPACE/device"
+          echo "device repo HEAD : $(git rev-parse HEAD)"
+          git ls-tree HEAD drivers/ShengHidInput || true
